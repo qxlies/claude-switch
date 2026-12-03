@@ -42,6 +42,107 @@ struct GlassBackground: NSViewRepresentable {
     }
 }
 
+/// Soft blur behind a group of glass tiles, the way Control Center does it: no fill, no tint, no border,
+/// just whatever is behind the panel blurred, fading out smoothly past the tiles' rounded outline.
+/// The view is laid out `margin` points larger than the tiles on every side; the blur is full under the
+/// tiles and fades to nothing across that margin.
+struct PanelBackdrop: NSViewRepresentable {
+    var cornerRadius: CGFloat
+    var margin: CGFloat
+    var blending: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> BlurOnlyEffectView {
+        let v = BlurOnlyEffectView()
+        v.state = .active
+        v.material = .popover
+        configure(v)
+        return v
+    }
+
+    func updateNSView(_ v: BlurOnlyEffectView, context: Context) { configure(v) }
+
+    private func configure(_ v: BlurOnlyEffectView) {
+        v.blendingMode = blending
+        v.maskImage = Self.featheredMask(cornerRadius: cornerRadius, margin: margin)
+        v.stripToBlur()
+    }
+
+    private static var masks: [String: NSImage] = [:]
+
+    /// A stretchable mask: opaque inside the tiles' continuous-corner outline, fading out across the margin.
+    /// (NSVisualEffectView clips its blur with the mask's alpha.)
+    static func featheredMask(cornerRadius r: CGFloat, margin m: CGFloat) -> NSImage {
+        let key = "\(r)/\(m)"
+        if let img = masks[key] { return img }
+        let scale: CGFloat = 2
+        // The edge region holds the fade plus the corner curve (continuous corners reach ~1.6 r in); only
+        // the uniform middle is stretched
+        let inset = ceil(m * 1.25 + (r + m / 2) * 1.6)
+        let side = inset * 2 + 2
+        let px = Int(side * scale)
+        guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return NSImage() }
+        ctx.scaleBy(x: scale, y: scale)
+        // The outline sits halfway into the margin; a blur of a quarter margin makes it ~98% opaque at the
+        // tiles' edge and ~2% at the view's edge
+        let outline = CGRect(x: 0, y: 0, width: side, height: side).insetBy(dx: m / 2, dy: m / 2)
+        ctx.addPath(RoundedRectangle(cornerRadius: r + m / 2, style: .continuous).path(in: outline).cgPath)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fillPath()
+        guard let sharp = ctx.makeImage() else { return NSImage() }
+        let shape = CIImage(cgImage: sharp)
+        let soft = shape.applyingGaussianBlur(sigma: Double(m / 4 * scale)).cropped(to: shape.extent)
+        guard let cg = CIContext().createCGImage(soft, from: shape.extent) else { return NSImage() }
+        let img = NSImage(cgImage: cg, size: NSSize(width: side, height: side))
+        img.capInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        img.resizingMode = .stretch
+        masks[key] = img
+        return img
+    }
+}
+
+/// NSVisualEffectView reduced to its blur: the material's fill, tone and desktop-tint layers are hidden and
+/// the backdrop keeps only its Gaussian blur (no saturation boost). If a future macOS lays the layers out
+/// differently, nothing is hidden and it simply looks like the regular material.
+final class BlurOnlyEffectView: NSVisualEffectView {
+    var blurRadius: CGFloat = 20
+
+    override func updateLayer() { super.updateLayer(); stripToBlur() }
+    override func layout() { super.layout(); stripToBlur() }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); stripToBlur() }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }   // clicks go to the SwiftUI content around it
+
+    func stripToBlur() {
+        guard let root = layer else { return }
+        for material in root.sublayers ?? [] where material !== root.mask {
+            let parts = material.sublayers ?? []
+            guard let backdrop = parts.first(where: { NSStringFromClass(type(of: $0)).contains("Backdrop") }) else { continue }
+            for part in parts where part !== backdrop && !part.isHidden { part.isHidden = true }
+            let keep = (backdrop.filters ?? []).filter {
+                let name = ($0 as AnyObject).value(forKey: "name") as? String
+                return name == "gaussianBlur" || name == "sdrNormalize"
+            }
+            if keep.count != backdrop.filters?.count { backdrop.filters = keep }
+            if keep.contains(where: { ($0 as AnyObject).value(forKey: "name") as? String == "gaussianBlur" }) {
+                backdrop.setValue(blurRadius, forKeyPath: "filters.gaussianBlur.inputRadius")
+            }
+        }
+    }
+}
+
+struct PanelBackdropBlendingKey: EnvironmentKey {
+    static let defaultValue: NSVisualEffectView.BlendingMode = .behindWindow
+}
+
+extension EnvironmentValues {
+    /// The real panel blurs what's behind the window; the screenshot preview blurs its own in-window wallpaper.
+    var panelBackdropBlending: NSVisualEffectView.BlendingMode {
+        get { self[PanelBackdropBlendingKey.self] }
+        set { self[PanelBackdropBlendingKey.self] = newValue }
+    }
+}
+
 /// Window-wide translucent backdrop (behind-window blur).
 struct WindowBackdrop: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .underWindowBackground
@@ -172,10 +273,49 @@ struct Avatar: View {
     }
 }
 
+/// "Live · just now" / "3 hours ago", with a one-tap way to turn live usage on.
+struct UsageFreshness: View {
+    var usage: Usage?
+    @ObservedObject private var live = LiveUsage.shared
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if live.phase == .fetching {
+                ProgressView().controlSize(.mini).scaleEffect(0.8).frame(width: 12, height: 12)
+            } else if live.isOn && usage?.isLive == true {
+                Circle().fill(Palette.usage(0)).frame(width: 6, height: 6)
+                    .shadow(color: Palette.usage(0).opacity(0.6), radius: 3)
+            }
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(usage?.isOld == true && !live.isOn ? Color.orange : Color.secondary)
+                .lineLimit(1)
+            if !live.isOn {
+                Button { live.setOn(true) } label: {
+                    Label("Live", systemImage: "bolt.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.claude)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().fill(Palette.claude.opacity(0.16)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Fetch fresh limits from Anthropic every 2 minutes, with the sign-in Claude already has. macOS asks once to allow access to Claude's Keychain key.")
+            }
+        }
+    }
+
+    private var label: String {
+        guard let u = usage, let d = u.updated else { return "no data yet" }
+        return (u.isLive && live.isOn ? "Live · " : "") + Fmt.relative(d)
+    }
+}
+
 struct UsageBar: View {
     var label: String
     var value: Double?
     var stale = false
+    var detail: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -198,6 +338,9 @@ struct UsageBar: View {
                 }
             }
             .frame(height: 6)
+            if let detail {
+                Text(detail).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+            }
         }
     }
 }

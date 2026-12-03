@@ -8,7 +8,10 @@ How Claude Desktop (4.4xxx) stores things:
     so a snapshot can simply be copied away and put back.
   * Local Code and Cowork sessions live in <userData>/claude-code-sessions/<accountUuid>/<orgUuid>/
     and <userData>/local-agent-mode-sessions/<accountUuid>/<orgUuid>/. Another account looks in another
-    folder, which is why chats seem to disappear.
+    folder, which is why chats seem to disappear. The org part comes from the lastActiveOrg cookie, so one
+    account can switch between orgs; the app reports the org it uses in sshTransportFlagLastAnswer.
+  * Sidebar sections are stored per <acct>/<org> in claude_desktop_config.json
+    (preferences.epitaxyPrefs["dframe-code-sections"]), so they have to travel with the workspace.
   * Symlinks don't work: the app opens these folders with O_NOFOLLOW and treats a symlink as tampering.
     So on every switch the workspace folder is physically moved under the new account's IDs.
   * lastKnownAccountUuid in config.json must match the account, otherwise on startup the app decides a
@@ -33,7 +36,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 REPO = "qxlies/claude-switch"
 BUNDLE_ID = "com.anthropic.claudefordesktop"
 APP_BUNDLE_ID = "io.github.qxlies.claude-switch"
@@ -42,6 +45,8 @@ HOME = Path(os.environ.get("CLAUDE_SWITCH_HOME", Path.home() / ".claude-switch")
 STATE_FILE = HOME / "state.json"
 LOG_FILE = HOME / "switch.log"
 LOCK_FILE = HOME / "worker.lock"
+# Usage readings the Claude Switch app fetched itself (percentages only, no credentials)
+LIVE_USAGE_FILE = HOME / "live-usage.json"
 KEEP_BACKUPS = 8
 # Where the app stores the claude.ai / Gateway mode choice
 MODE_FILE = APP_DIR.parent / (APP_DIR.name + "-3p") / "claude_desktop_config.json"
@@ -62,6 +67,13 @@ AUTH_KEYS = [
 ]
 # Workspace folders, keyed by <acct>/<org>
 WORKSPACE_DIRS = ["claude-code-sessions", "local-agent-mode-sessions"]
+# Also keyed by <acct>/<org>, but sessions point at these by absolute path, so they stay where they are.
+# Only used to tell which org an account works in.
+ORG_HINT_DIRS = WORKSPACE_DIRS + ["scratch-workspaces"]
+# Small JSON files in the workspace that both sides may have: merged instead of one replacing the other
+MERGEABLE_JSON = {"scheduled-tasks.json", "tasks.json"}
+# A load hint the app rebuilds by itself; a stale copy is dropped after a merge
+ARCHIVED_HINT = "archived-sessions.idx"
 # Per-account settings that are NOT carried over (server-side gates and rate-limit counters)
 PREF_DENY = ("bypassPermissionsGateByAccount", "autoResumeRateLimit", "auto-mode-denial-count")
 
@@ -135,6 +147,10 @@ def copy_any(src, dst):
 
 def short(uuid):
     return (uuid or "?")[:8]
+
+
+def is_uuid(s):
+    return isinstance(s, str) and len(s) == 36 and s.count("-") == 4
 
 
 def lock_owner():
@@ -267,31 +283,41 @@ def current_account():
     return acct if logged_in else None
 
 
-def org_dirs(acct):
+def org_dirs(acct, families=ORG_HINT_DIRS):
+    """{org: newest mtime} of the per-org folders the app made for this account."""
     found = {}
-    for fam in WORKSPACE_DIRS:
+    for fam in families:
         base = APP_DIR / fam / acct
         if base.is_dir():
             for d in base.iterdir():
-                if d.is_dir() and len(d.name) == 36:
+                if d.is_dir() and is_uuid(d.name):
                     found[d.name] = max(found.get(d.name, 0), d.stat().st_mtime)
     return found
 
 
-def detect_org(acct, cfg=None):
+def live_org(acct, cfg=None):
+    """The org the app itself last reported for this account (it keeps it in config.json)."""
     cfg = cfg if cfg is not None else app_config()
     s = cfg.get("sshTransportFlagLastAnswer") or {}
-    if s.get("accountUuid") == acct and s.get("orgUuid"):
+    if s.get("accountUuid") == acct and is_uuid(s.get("orgUuid")):
         return s["orgUuid"]
+    return None
+
+
+def detect_org(acct, cfg=None):
+    cfg = cfg if cfg is not None else app_config()
+    org = live_org(acct, cfg)
+    if org:
+        return org
+    dirs = org_dirs(acct)
+    if dirs:
+        return max(dirs, key=dirs.get)
     prefs = (read_json(APP_DIR / "claude_desktop_config.json", {}) or {}).get("preferences", {})
     for v in (prefs.get("epitaxyPrefs") or {}).values():
         if isinstance(v, dict):
             for k in v:
                 if isinstance(k, str) and k.startswith(acct + "/"):
                     return k.split("/", 1)[1]
-    dirs = org_dirs(acct)
-    if dirs:
-        return max(dirs, key=dirs.get)
     stamps = {k.rsplit(":", 1)[1]: v for k, v in cfg.items() if k.startswith("dxt:allowlistLastUpdated:")}
     if stamps:
         return max(stamps, key=stamps.get)
@@ -349,70 +375,174 @@ def restore_auth(name):
 
 # ───────────────────────── workspace ─────────────────────────
 
-def merge_move(src, dst, conflicts):
-    """Move src into dst. On a conflict src (the workspace being carried) wins; dst's copy goes to `conflicts`."""
+def merge_json_lists(src, dst):
+    """Merge two workspace JSON files (scheduled tasks, backlog): lists of {"id": …} are joined by id with
+    src winning, other src keys win, dst-only keys stay. Returns False when the files can't be merged."""
+    try:
+        a, b = read_json(src), read_json(dst)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    out = dict(b)
+    for k, v in a.items():
+        w = b.get(k)
+        if isinstance(v, list) and isinstance(w, list) and all(isinstance(x, dict) and "id" in x for x in v + w):
+            ids = {x["id"] for x in v}
+            out[k] = v + [x for x in w if x["id"] not in ids]
+        elif isinstance(v, dict) and isinstance(w, dict) and k == "recordedSkips":
+            out[k] = {**w, **v}
+        else:
+            out[k] = v
+    write_json(dst, out)
+    src.unlink()
+    return True
+
+
+def merge_move(src, dst, conflicts, skip=()):
+    """Move src into dst. On a conflict src (the workspace being carried) wins; dst's copy goes to `conflicts`.
+    Top-level entries named in `skip` stay in src."""
     if not src.exists():
         return
-    if not dst.exists():
+    if not dst.exists() and not skip:
         dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.rename(src, dst)
         return
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
     for entry in list(src.iterdir()):
+        if entry.name in skip:
+            continue
         target = dst / entry.name
         if not target.exists():
             os.rename(entry, target)
         elif entry.is_dir() and target.is_dir():
             merge_move(entry, target, conflicts / entry.name)
+        elif entry.name in MERGEABLE_JSON and entry.is_file() and target.is_file() and merge_json_lists(entry, target):
+            continue
         else:
             conflicts.mkdir(parents=True, exist_ok=True)
             os.rename(target, conflicts / entry.name)
-            os.rename(entry, target)
+            if entry.name == ARCHIVED_HINT:  # neither copy covers the merged folder; the app rebuilds it
+                os.rename(entry, conflicts / (entry.name + ".carried"))
+            else:
+                os.rename(entry, target)
     try:
         src.rmdir()
     except OSError:
         pass
 
 
-def move_workspace(src_acct, src_org, dst_acct, dst_org, backup_dir):
-    if (src_acct, src_org) == (dst_acct, dst_org):
-        return
-    log(f"Moving workspace {short(src_acct)}/{short(src_org)} → {short(dst_acct)}/{short(dst_org)}")
+def session_count(acct, org):
+    n = 0
     for fam in WORKSPACE_DIRS:
-        src = APP_DIR / fam / src_acct / src_org
-        dst = APP_DIR / fam / dst_acct / dst_org
-        merge_move(src, dst, backup_dir / "conflicts" / fam)
-        try:
-            (APP_DIR / fam / src_acct).rmdir()  # drop the now-empty account folder
-        except OSError:
-            pass
+        d = APP_DIR / fam / acct / org
+        if d.is_dir():
+            n += sum(1 for f in d.iterdir() if f.name.startswith("local_"))
+    return n
 
 
-def copy_prefs(src_acct, src_org, dst_acct, dst_org):
-    """Copy per-account settings (sidebar groups and sections, permission modes, presets)."""
-    if src_acct == dst_acct and src_org == dst_org:
+def has_movable(acct, org):
+    """Anything in this workspace folder besides another org's plugin manifests."""
+    for fam in WORKSPACE_DIRS:
+        d = APP_DIR / fam / acct / org
+        if d.is_dir() and any(e.name != "rpm" for e in d.iterdir()):
+            return True
+    return False
+
+
+def workspace_pairs(accts):
+    """Every <acct>/<org> workspace folder that exists for these accounts."""
+    pairs = set()
+    for acct in accts:
+        for org in org_dirs(acct, WORKSPACE_DIRS):
+            pairs.add((acct, org))
+    return pairs
+
+
+def stray_pairs(st, keep):
+    """Workspace folders of saved accounts, other than `keep`, that hold chats: sessions the app wrote while
+    signed in outside the script, or after the account moved to another org. They belong to the workspace."""
+    accts = {p["accountUuid"] for p in st["profiles"].values()}
+    cur = current_account()
+    if cur:
+        accts.add(cur)
+    return sorted(p for p in workspace_pairs(accts) if p != keep and session_count(*p) > 0)
+
+
+def gather_workspace(st, dst_acct, dst_org, backup_dir):
+    """Move the shared workspace, plus any chats left in other folders of saved accounts, to <dst_acct>/<dst_org>."""
+    dst = (dst_acct, dst_org)
+    ws = st.get("workspace")
+    main = (ws["acct"], ws["org"]) if ws else None
+    accts = {p["accountUuid"] for p in st["profiles"].values()}
+    strays = sorted(p for p in workspace_pairs(accts) if p not in (dst, main) and has_movable(*p))
+    # Strays first, the tracked workspace last: on a name conflict the tracked workspace wins
+    sources = strays + ([main] if main and main != dst else [])
+    for acct, org in sources:
+        kind = "workspace" if (acct, org) == main else "chats left in"
+        log(f"Moving {kind} {short(acct)}/{short(org)} → {short(dst_acct)}/{short(dst_org)} "
+            f"({session_count(acct, org)} sessions)")
+        for fam in WORKSPACE_DIRS:
+            # Another org's plugin manifests (rpm) stay where they are rather than mixing into this org's
+            merge_move(APP_DIR / fam / acct / org, APP_DIR / fam / dst_acct / dst_org,
+                       backup_dir / "conflicts" / fam / f"{short(acct)}-{short(org)}",
+                       skip=() if (acct, org) == main else ("rpm",))
+            try:
+                (APP_DIR / fam / acct).rmdir()  # drop the now-empty account folder
+            except OSError:
+                pass
+
+
+def copy_prefs(sources, dst_acct, dst_org):
+    """Copy per-account settings (sidebar sections and groups, permission modes, presets) to dst.
+    `sources` is a list of (acct, org) in priority order: for every setting the first one that has it wins."""
+    sources = [s for s in sources if s and s != (dst_acct, dst_org)]
+    if not sources:
         return
+
+    def forms(acct, org):  # the ways the app spells an account+org pair in setting keys
+        return (f"{acct}/{org}", f"{org}:{acct}", f"{acct}:{org}")
+
+    dst_forms = forms(dst_acct, dst_org)
+
+    def carry_pair(container):
+        """container is keyed by account+org pairs: copy the first source's entry to dst, in the same spelling."""
+        for acct, org in sources:
+            for i, key in enumerate(forms(acct, org)):
+                if key in container:
+                    container[dst_forms[i]] = copy.deepcopy(container[key])
+                    return
+
+    def carry_acct(container):
+        for acct, _ in sources:
+            if acct in container:
+                container[dst_acct] = copy.deepcopy(container[acct])
+                return
+
+    denied = lambda k: any(x in k for x in PREF_DENY)  # noqa: E731
     path = APP_DIR / "claude_desktop_config.json"
     d = read_json(path)
     if d:
         prefs = d.get("preferences", {})
         for k, v in list(prefs.items()):
-            if k.endswith("ByAccount") and isinstance(v, dict) and k not in PREF_DENY and src_acct in v:
-                v[dst_acct] = copy.deepcopy(v[src_acct])
+            if isinstance(v, dict) and not denied(k):
+                carry_acct(v) if k.endswith("ByAccount") else carry_pair(v)  # e.g. chicagoChoiceByOrgAccount
         ep = prefs.get("epitaxyPrefs") or {}
-        src_pair, dst_pair = f"{src_acct}/{src_org}", f"{dst_acct}/{dst_org}"
         for k, v in list(ep.items()):
-            if any(x in k for x in PREF_DENY):
-                continue
-            if k.endswith("." + src_acct):
-                ep[k[: -len(src_acct)] + dst_acct] = copy.deepcopy(v)
-            elif isinstance(v, dict) and src_pair in v:
-                v[dst_pair] = copy.deepcopy(v[src_pair])
+            if isinstance(v, dict) and not denied(k):
+                carry_pair(v)  # dframe-code-sections (the sidebar sections) is keyed "acct/org"
+        for acct, _ in reversed(sources):  # keys that end with ".<acct>"; the first source is applied last and wins
+            for k, v in list(ep.items()):
+                if k.endswith("." + acct) and not denied(k):
+                    ep[k[: -len(acct)] + dst_acct] = copy.deepcopy(v)
         write_json(path, d)
     path = APP_DIR / "ccd-session-presets.json"
     d = read_json(path)
-    if d and src_acct in d.get("byAccount", {}):
-        d["byAccount"][dst_acct] = copy.deepcopy(d["byAccount"][src_acct])
-        write_json(path, d)
+    if d and isinstance(d.get("byAccount"), dict):
+        before = json.dumps(d["byAccount"].get(dst_acct), sort_keys=True)
+        carry_acct(d["byAccount"])
+        if json.dumps(d["byAccount"].get(dst_acct), sort_keys=True) != before:
+            write_json(path, d)
 
 
 def make_backup(tag):
@@ -437,9 +567,7 @@ def ensure_registered(st, acct, name=None):
     """Register the current account as a profile if it isn't one yet."""
     existing = profile_by_acct(st, acct)
     if existing:
-        org = detect_org(acct)
-        if org and org != st["profiles"][existing].get("orgUuid") and org in org_dirs(acct):
-            st["profiles"][existing]["orgUuid"] = org
+        refresh_org(st, existing)
         return existing
     name = name or f"account-{short(acct)}"
     org = detect_org(acct)
@@ -448,6 +576,16 @@ def ensure_registered(st, acct, name=None):
     st["profiles"][name] = {"accountUuid": acct, "orgUuid": org, "addedAt": datetime.now().isoformat(timespec="seconds")}
     log(f"Current account saved as profile '{name}' ({short(acct)}/{short(org)})")
     return name
+
+
+def refresh_org(st, name):
+    """Follow the org the app uses for this account now (it can change: the lastActiveOrg cookie)."""
+    p = st["profiles"][name]
+    live = live_org(p["accountUuid"])
+    org = live or detect_org(p["accountUuid"])
+    if org and org != p.get("orgUuid") and (live or org in org_dirs(p["accountUuid"])):
+        log(f"Profile '{name}' now works in organization {short(org)} (was {short(p.get('orgUuid'))})")
+        p["orgUuid"] = org
 
 
 def init_workspace(st):
@@ -482,24 +620,42 @@ def cmd_save(args):
     log(f"Done. Profiles: {', '.join(st['profiles'])}")
 
 
-def attach_workspace(st, name, bdir):
-    """Move the workspace (sessions + settings) to where profile `name`'s account will look for it."""
+def attach_workspace(st, name, bdir, prefs_from=()):
+    """Move the workspace (sessions + settings) to where profile `name`'s account will look for it.
+    Settings come from the tracked workspace first, then from `prefs_from` (e.g. the account being left)."""
     tp = st["profiles"][name]
     ws = st["workspace"]
-    if ws:
-        move_workspace(ws["acct"], ws["org"], tp["accountUuid"], tp["orgUuid"], bdir)
-        copy_prefs(ws["acct"], ws["org"], tp["accountUuid"], tp["orgUuid"])
+    gather_workspace(st, tp["accountUuid"], tp["orgUuid"], bdir)
+    main = (ws["acct"], ws["org"]) if ws else None
+    copy_prefs([main, *prefs_from], tp["accountUuid"], tp["orgUuid"])
     st["workspace"] = {"acct": tp["accountUuid"], "org": tp["orgUuid"]}
     st["active"] = name
     save_state(st)
 
 
-def workspace_mismatch(st):
-    """Profile name of the current sign-in if the workspace is not under it (signed in outside the script)."""
+def mismatch_reason(st):
+    """Why the chats are not where the signed-in account looks for them, or None.
+    account: signed in outside the script; organization: the app moved this account to another org;
+    strays: some chats were written to another folder of a saved account."""
     cur = current_account()
     ws = st.get("workspace")
-    if not cur or not ws or ws["acct"] == cur:
+    if not cur or not ws:
         return None
+    if ws["acct"] != cur:
+        return "account"
+    live = live_org(cur)
+    if live and live != ws["org"]:
+        return "organization"
+    if stray_pairs(st, (ws["acct"], ws["org"])):
+        return "strays"
+    return None
+
+
+def workspace_mismatch(st):
+    """Profile name of the current sign-in if chats need to be moved to it, else None."""
+    if not mismatch_reason(st):
+        return None
+    cur = current_account()
     return profile_by_acct(st, cur) or f"account-{short(cur)}"
 
 
@@ -521,7 +677,9 @@ def do_switch(st, target, force):
         snapshot_auth(cur_name)
         log(f"Sign-in for '{cur_name}' saved")
     restore_auth(target)
-    attach_workspace(st, target, bdir)
+    refresh_org(st, target)  # the restored sign-in says which org the app used for it last time
+    leaving = st["profiles"][cur_name] if cur_name else None
+    attach_workspace(st, target, bdir, prefs_from=[(leaving["accountUuid"], leaving["orgUuid"])] if leaving else [])
     log(f"Switched to '{target}'. Launching Claude.")
     notify(f"Active account: {target}")
     launch_app()
@@ -642,19 +800,48 @@ def cmd_list(args):
         print(f" {mark} {name:<20} {short(p['accountUuid'])}/{short(p['orgUuid'])}  {has}{wsm}")
     if cur and not profile_by_acct(st, cur):
         print(f" ● (not saved)           {short(cur)}  ← current sign-in, save it: claude-switch save <name>")
-    if workspace_mismatch(st):
-        print("\n ⚠ Chats are under another account, not the current sign-in. Move them: claude-switch sync")
+    reason = mismatch_reason(st)
+    if reason:
+        what = {"account": "Chats are under another account, not the current sign-in",
+                "organization": "Claude moved this account to another organization; chats are still in the old one",
+                "strays": "Some chats were saved under another account or organization"}[reason]
+        print(f"\n ⚠ {what}. Move them here: claude-switch sync")
+
+
+def read_json_quiet(path, default):
+    try:
+        return read_json(path, default) or default
+    except (OSError, ValueError):
+        return default
 
 
 def usage_by_org():
-    """Latest plan usage per organization from the app's own history: fh = 5-hour window %, sd = weekly %."""
-    hist = read_json(APP_DIR / "plan-usage-history.json", {}) or {}
+    """Latest plan usage per organization: fiveHour = 5-hour window %, weekly = 7-day %.
+    Two sources: the app's own history (it refreshes rarely: only while its tray menu is in use) and the
+    readings the Claude Switch app fetches itself when live usage is on (fresher, with reset times)."""
+    samples = []
+    for s in read_json_quiet(APP_DIR / "plan-usage-history.json", {}).get("samples", []):
+        u = s.get("u") if isinstance(s.get("u"), dict) else s  # version 1 kept fh/sd at the top level
+        samples.append({"t": s.get("t"), "org": s.get("org"), "fh": u.get("fh"), "sd": u.get("sd")})
+    for s in read_json_quiet(LIVE_USAGE_FILE, {}).get("samples", []):
+        samples.append({"t": s.get("t"), "org": s.get("org"), "fh": s.get("fh"), "sd": s.get("sd"),
+                        "fhReset": s.get("fhReset"), "sdReset": s.get("sdReset"), "live": True})
     out = {}
-    for s in sorted(hist.get("samples", []), key=lambda s: s.get("t", 0)):
-        u = s.get("u") or {}
+    for s in sorted((s for s in samples if isinstance(s.get("t"), (int, float))), key=lambda s: s["t"]):
         e = out.setdefault(s.get("org"), {"history": []})
-        e.update({"fiveHour": u.get("fh"), "weekly": u.get("sd"), "at": s.get("t")})
-        e["history"].append({"t": s.get("t"), "fiveHour": u.get("fh"), "weekly": u.get("sd")})
+        e.update({"fiveHour": s["fh"], "weekly": s["sd"], "at": s["t"], "source": "live" if s.get("live") else "claude"})
+        if s.get("live"):
+            e["fiveHourResetsAt"], e["weeklyResetsAt"] = s.get("fhReset"), s.get("sdReset")
+        else:  # an older reset time no longer describes the window this reading is from
+            for k in ("fiveHourResetsAt", "weeklyResetsAt"):
+                if (e.get(k) or 0) < s["t"]:
+                    e[k] = None
+        point = {"t": s["t"], "fiveHour": s["fh"], "weekly": s["sd"]}
+        h = e["history"]
+        if h and s["t"] - h[-1]["t"] < 10 * 60 * 1000:  # one point per 10 minutes keeps the trend readable
+            h[-1] = point
+        else:
+            h.append(point)
     for e in out.values():
         e["history"] = e["history"][-30:]
     return out
@@ -684,22 +871,31 @@ def cmd_status(args):
     mode = (read_json(MODE_FILE, {}) or {}).get("deploymentMode")
     profiles = []
     for name, p in st["profiles"].items():
+        active = p["accountUuid"] == cur
+        saved_keys = profile_dir(name) / "auth" / "config-keys.json"
         profiles.append({
             "name": name,
             "accountUuid": p["accountUuid"],
             "orgUuid": p["orgUuid"],
             "addedAt": p.get("addedAt"),
-            "active": p["accountUuid"] == cur,
+            "active": active,
             "hasSavedSignIn": (profile_dir(name) / "auth").is_dir(),
             "holdsWorkspace": bool(ws) and ws["acct"] == p["accountUuid"],
             "usage": usage.get(p["orgUuid"]),
+            # Where this account's (encrypted) sign-in lives, for the app's opt-in live usage
+            "signInFile": str(APP_DIR / "config.json") if active else (str(saved_keys) if saved_keys.exists() else None),
         })
+    reason = mismatch_reason(st)
     out = {
         "version": VERSION,
         "currentAccount": cur,
         "currentProfile": profile_by_acct(st, cur) if cur else None,
-        "workspace": dict(ws, **workspace_stats(ws["acct"], ws["org"])) if ws else None,
-        "mismatch": bool(workspace_mismatch(st)),
+        "workspace": dict(ws, **workspace_stats(ws["acct"], ws["org"]),
+                          strayChats=sum(session_count(*p) for p in stray_pairs(st, (ws["acct"], ws["org"]))))
+        if ws else None,
+        "mismatch": bool(reason),
+        "mismatchReason": reason,
+        "home": str(HOME),
         "busy": lock_owner() is not None,
         "appMode": mode,
         "tokensToday": tokens.get("tokens") if tokens.get("date") == datetime.now().strftime("%Y-%m-%d") else 0,

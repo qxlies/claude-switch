@@ -56,8 +56,10 @@ final class Store: ObservableObject {
                 }
                 do {
                     let s = try JSONDecoder().decode(Status.self, from: data)
+                    let first = self.status == nil
                     if s != self.status { self.status = s }
                     self.loadError = nil
+                    if first { LiveUsage.shared.fetchIfStale() }  // it needs the profiles to know whom to ask about
                 } catch {
                     self.loadError = "Could not read state: \(error.localizedDescription)"
                 }
