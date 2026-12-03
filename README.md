@@ -36,9 +36,9 @@ $ claude-switch use work
 ```
 
 - **Lives in the menu bar.** A Control Center-style glass panel shows who you're signed in as, your 5-hour and weekly limits, and every account one click away.
-- **Usage limits for every account.** The current session (5-hour) and weekly limits, with a weekly trend, taken from Claude Desktop's own readings.
+- **Usage limits for every account.** The current session (5-hour) and weekly limits with reset times and a weekly trend. Turn on **Live usage** to have them refreshed every couple of minutes.
 - **One-click switching.** From the menu bar, the app window, or `claude-switch use <name>`.
-- **Shared local workspace.** Code and Cowork sessions, scheduled tasks, sidebar groups, per-folder permission modes and session presets move with every switch.
+- **Shared local workspace.** Code and Cowork sessions, scheduled tasks, sidebar groups and sections, per-folder permission modes and session presets move with every switch. Sessions left behind under another account or organization are gathered back.
 - **No signing in again.** Each account's sign-in is saved locally and restored when you switch back.
 - **Backup before every change.** The last 8 are kept in `~/.claude-switch/backups/`.
 - **Native and light.** SwiftUI with real Liquid Glass on macOS 26 and later (vibrancy on older systems); the switching engine is one Python file with no dependencies.
@@ -155,14 +155,14 @@ Profile names can contain letters, digits, `-`, `_` and `.`, with no spaces.
 
 ### Menu bar panel
 
-Click the icon in the menu bar (it can also show the active account's weekly usage next to it). A floating glass panel, styled like Control Center, opens with:
+Click the icon in the menu bar (it can also show the active account's weekly usage next to it). A floating glass panel, styled like Control Center, opens over a soft blur of whatever is behind it, with:
 
 - **who you're signed in as**, how many shared chats there are, and whether Claude is open;
-- **usage limits**: the current 5-hour session and the weekly limit, with the time of the last reading;
+- **usage limits**: the current 5-hour session and the weekly limit, when each resets, and how fresh the reading is (**⚡ Live** turns on live usage);
 - **your accounts**, each with its own limits; hover one and click **Switch**;
 - **＋ Add account**, settings and quit.
 
-While a switch is running, the panel shows its progress. If you signed in to another account directly in Claude, it offers to **move your chats** to it.
+While a switch is running, the panel shows its progress. If you signed in to another account directly in Claude, Claude moved to another organization, or some chats were left under another account, it offers to **move your chats**.
 
 ### Main window
 
@@ -172,10 +172,18 @@ Open it from the panel or from Spotlight. The sidebar lists your accounts; for e
 - the shared workspace: Code chats, Cowork sessions, last activity and tokens used today;
 - **Switch to …** (or **Open Claude** for the active account) and a **…** menu with Rename, Backups, Log and Remove.
 
-**Settings** has: launch at login, show weekly usage in the menu bar, keep the icon in the Dock (by default it appears only while the window is open), and installing the `claude-switch` command.
+**Settings** has: launch at login, show weekly usage in the menu bar, keep the icon in the Dock (by default it appears only while the window is open), **Live usage**, and installing the `claude-switch` command.
 
-> [!NOTE]
-> Limits come from Claude Desktop's own readings (`plan-usage-history.json`), so an account's numbers refresh while you use it. For other accounts you see their last known values. A 5-hour reading older than five hours is shown dimmed, because that window has already reset.
+### Usage limits and Live usage
+
+By default, limits come from Claude Desktop's own readings (`plan-usage-history.json`). Claude only takes them while its own usage display is on and you've opened it recently, so they can be hours old even while you use Claude. A 5-hour reading whose window has already reset is shown dimmed.
+
+**Live usage** (off by default; turn it on in Settings or with **⚡ Live** in the panel) asks Anthropic directly, about every 2 minutes and each time you open the panel:
+
+- The first time, macOS asks whether Claude Switch may use the "Claude Safe Storage" key from your Keychain. Allow it (**Always Allow** keeps it from asking again until Claude Switch is updated). Claude Switch uses it to read the sign-in tokens that Claude Desktop already keeps.
+- It reads the active account's token, plus the tokens of saved accounts that are still valid. Tokens stay in memory and are sent only to `api.anthropic.com`, the same request Claude Desktop makes for its own usage display.
+- Readings are saved to `~/.claude-switch/live-usage.json`, so `claude-switch list` and `status` show them too.
+- If you deny the Keychain request, Live usage turns itself off and nothing else changes.
 
 > [!NOTE]
 > The first time you switch, macOS asks whether Claude Switch can control Claude. Allow it, otherwise it can't quit and relaunch Claude.
@@ -211,6 +219,8 @@ local-agent-mode-sessions/<account ID>/<organization ID>/
 ```
 
 Another account looks for sessions in another folder, which is why they "disappear". A symlink won't do: the app opens these folders with `O_NOFOLLOW` and treats a symlink as tampering. So on each switch the folder is physically moved under the new account's IDs (`rename`, instant). If files conflict, the workspace being carried wins and the other copy goes into the backup.
+
+The organization ID can change under you too (Claude follows the organization you last used on claude.ai), and sessions created while signed in outside the script land in that account's own folder. So every switch and `sync` checks which organization Claude reports, then gathers sessions from the folders of every saved account. Scheduled tasks are merged rather than replaced. Sidebar sections and other per-account settings are stored in `claude_desktop_config.json` under the account and organization IDs, and are copied to the new pair.
 
 **What `use` does:**
 
@@ -282,7 +292,10 @@ The saved sign-in expired. This usually happens when an account wasn't used for 
 Fixed in 1.1.0, so update with `claude-switch update`. If you still end up in Gateway, click "Sign out" and sign in with claude.ai.
 
 **Chats disappeared after signing in to another account directly in Claude.**
-They aren't deleted, they are under the previous account. Run `claude-switch sync`. To avoid this, don't use "Sign out" inside Claude; switch with the script instead.
+They aren't deleted, they are under the previous account or organization. Run `claude-switch sync` (or click **Move chats** in the panel): it gathers them from every saved account, together with their sidebar sections. To avoid this, don't use "Sign out" inside Claude; switch with the script instead.
+
+**Usage limits are hours old.**
+Claude Desktop rarely records them on its own. Turn on **Live usage** (see [Usage limits and Live usage](#usage-limits-and-live-usage)).
 
 **"Claude did not quit".**
 Claude is most likely showing a confirmation dialog (for example, sessions are running). Confirm it, or rerun the command with `--force`.
@@ -295,7 +308,7 @@ The script's log is `~/.claude-switch/switch.log`. Claude's logs are in `~/Libra
 
 ## Security and privacy
 
-- Everything runs locally: the script sends nothing anywhere and talks to no servers (except GitHub, in `update`).
+- Everything runs locally: the script sends nothing anywhere and talks to no servers (except GitHub, in `update`). The only exception in the app is **Live usage**, which is off until you turn it on: it sends your accounts' existing sign-in tokens to `api.anthropic.com` to read the limits, and nowhere else.
 - Saved sign-ins are stored in `~/.claude-switch/profiles` with `700` permissions (only your macOS user can read them). They are encrypted with Claude's key from your Keychain, so they are useless on another computer.
 
 > [!CAUTION]

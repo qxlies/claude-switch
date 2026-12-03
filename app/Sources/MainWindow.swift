@@ -133,6 +133,7 @@ struct SidebarRow<Content: View>: View {
 
 struct ProfileDetail: View {
     @EnvironmentObject var store: Store
+    @ObservedObject private var live = LiveUsage.shared
     var profile: Profile
     @State private var renaming = false
     @State private var confirmRemove = false
@@ -202,11 +203,12 @@ struct ProfileDetail: View {
     }
 
     private var mismatchBanner: some View {
-        HStack(spacing: 12) {
+        let text = store.status?.mismatchText ?? (title: "", detail: "")
+        return HStack(spacing: 12) {
             Image(systemName: "tray.and.arrow.down.fill").font(.title3).foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Your chats are under another account").font(.system(size: 13, weight: .semibold))
-                Text("You signed in without Claude Switch. Move the shared workspace here.").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(text.title).font(.system(size: 13, weight: .semibold))
+                Text(text.detail).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer()
             Button("Move chats here") { store.syncWorkspace() }.buttonStyle(GlassButtonStyle(prominent: true, tint: .orange))
@@ -218,11 +220,17 @@ struct ProfileDetail: View {
     private var usageSection: some View {
         let u = profile.usage
         return VStack(alignment: .leading, spacing: 10) {
-            SectionTitle("Usage limits", trailing: u?.updated.map { "Updated \(Fmt.relative($0))" } ?? "No data yet")
+            HStack(alignment: .firstTextBaseline) {
+                Text("Usage limits").font(.system(size: 17, weight: .semibold))
+                Spacer()
+                UsageFreshness(usage: u)
+            }
             HStack(spacing: 14) {
-                gauge(title: "Current session", subtitle: u?.fiveHourIsStale == true ? "Window has likely reset" : "5-hour limit",
+                gauge(title: "Current session",
+                      subtitle: u?.fiveHourIsStale == true ? "Window has reset" : (Fmt.resets(u?.fiveHourResets) ?? "5-hour limit"),
                       value: u?.fiveHour, stale: u?.fiveHourIsStale ?? true)
-                gauge(title: "Weekly", subtitle: "7-day limit", value: u?.weekly, stale: false)
+                gauge(title: "Weekly", subtitle: Fmt.resets(u?.weeklyResets) ?? "7-day limit",
+                      value: u?.weekly, stale: u?.weeklyIsStale ?? false)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Weekly trend").font(.system(size: 13, weight: .semibold))
                     Text("Last \(u?.history.count ?? 0) readings").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -240,9 +248,19 @@ struct ProfileDetail: View {
                 .card()
             }
             .frame(height: 170)
-            Text("Readings come from Claude Desktop itself and refresh while you use that account.")
-                .font(.system(size: 11)).foregroundStyle(.tertiary)
+            Text(usageNote(u)).font(.system(size: 11)).foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func usageNote(_ u: Usage?) -> String {
+        if !live.isOn {
+            return "Readings come from Claude Desktop, which refreshes them only while its own menu bar item is in use. Turn on Live for fresh numbers."
+        }
+        if profile.active || u?.isLive == true {
+            return "Live from Anthropic, refreshed every 2 minutes while Claude Switch runs."
+        }
+        return "Saved accounts refresh live for a few hours after you switch away, while their sign-in token is still valid."
     }
 
     private func gauge(title: String, subtitle: String, value: Double?, stale: Bool) -> some View {
@@ -335,6 +353,7 @@ struct EmptyDetail: View {
 
 struct SettingsPane: View {
     @EnvironmentObject var store: Store
+    @ObservedObject private var live = LiveUsage.shared
     @AppStorage("showUsageInMenuBar") private var showUsage = true
     @AppStorage("showInDock") private var showInDock = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -355,6 +374,34 @@ struct SettingsPane: View {
                     Divider().opacity(0.4)
                     toggleRow("Keep icon in the Dock", "Otherwise the Dock icon appears only while this window is open.", isOn: $showInDock)
                         .onChange(of: showInDock) { _ in AppDelegate.shared?.updateActivationPolicy() }
+                }
+                group("Usage limits") {
+                    toggleRow("Live usage",
+                              "Claude Desktop refreshes its usage numbers only while its own menu bar item is in use. With this on, Claude Switch asks Anthropic every 2 minutes, using the sign-in Claude already has. macOS asks once to let Claude Switch use the “Claude Safe Storage” key. The token stays in memory and goes only to Anthropic.",
+                              isOn: Binding(get: { live.isOn }, set: { live.setOn($0) }))
+                    if live.isOn || live.phase != .off {
+                        Divider().opacity(0.4)
+                        HStack(spacing: 6) {
+                            switch live.phase {
+                            case .fetching:
+                                ProgressView().controlSize(.mini)
+                                Text("Fetching…")
+                            case .failed(let message):
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                Text(message)
+                            default:
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.usage(0))
+                                Text(live.lastSuccess.map { "Last reading \(Fmt.relative($0))" } ?? "Waiting for the first reading")
+                            }
+                            Spacer()
+                            if live.isOn {
+                                Button("Refresh now") { live.fetch() }.buttonStyle(GlassButtonStyle())
+                                    .disabled(live.phase == .fetching)
+                            }
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
                 }
                 group("Command line") {
                     HStack {

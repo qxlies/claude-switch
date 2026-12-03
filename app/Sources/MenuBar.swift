@@ -12,7 +12,11 @@ final class MenuBarController: NSObject {
     private let store = Store.shared
     var openMainWindow: (MainRoute) -> Void = { _ in }
 
+    /// Width of the tile column.
     static let width: CGFloat = 340
+    /// Room around the tiles where the background blur fades out (the window is this much larger on every side).
+    static let backdropMargin: CGFloat = 28
+    static var panelWidth: CGFloat { width + backdropMargin * 2 }
 
     override init() {
         super.init()
@@ -52,6 +56,7 @@ final class MenuBarController: NSObject {
 
     func show() {
         store.refresh()
+        LiveUsage.shared.fetchIfStale()
         let panel = self.panel ?? makePanel()
         self.panel = panel
         position(panel, height: panel.frame.height)
@@ -85,7 +90,7 @@ final class MenuBarController: NSObject {
     }
 
     private func makePanel() -> GlassPanel {
-        let panel = GlassPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 400))
+        let panel = GlassPanel(contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 400))
         let root = MenuPanelView(
             onHeight: { [weak self, weak panel] h in
                 guard let self, let panel else { return }
@@ -104,15 +109,17 @@ final class MenuBarController: NSObject {
         return panel
     }
 
-    /// Keep the panel's top edge just under the menu bar item.
+    /// Keep the tiles' top edge just under the menu bar item. The window reaches `backdropMargin` further out
+    /// on every side (up under the menu bar too) so the blur can fade out instead of ending at an edge.
     private func position(_ panel: NSPanel, height: CGFloat) {
         guard let button = item.button, let bw = button.window else { return }
         let b = bw.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = bw.screen?.visibleFrame ?? NSScreen.main!.visibleFrame
+        let m = Self.backdropMargin
         var x = b.midX - Self.width / 2
         x = min(max(x, screen.minX + 8), screen.maxX - Self.width - 8)
         let top = b.minY - 6
-        panel.setFrame(NSRect(x: x, y: top - height, width: Self.width, height: height), display: true)
+        panel.setFrame(NSRect(x: x - m, y: top + m - height, width: Self.panelWidth, height: height), display: true)
     }
 }
 
@@ -122,7 +129,8 @@ final class GlassPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        level = .statusBar
+        // Just under the menu bar, so the top of the fading blur slips beneath it and its items stay crisp
+        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
         collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
         isMovable = false
         hidesOnDeactivate = false
@@ -141,9 +149,14 @@ struct PanelHeightKey: PreferenceKey {
 
 struct MenuPanelView: View {
     @EnvironmentObject var store: Store
+    @ObservedObject private var live = LiveUsage.shared
+    @Environment(\.panelBackdropBlending) private var backdropBlending
     var onHeight: (CGFloat) -> Void
     var openMain: (MainRoute) -> Void
     var close: () -> Void
+
+    /// Tiles use 26 and sit 10 pt in, so the backdrop's corners stay concentric with theirs.
+    static let cornerRadius: CGFloat = 36
 
     var body: some View {
         VStack(spacing: 10) {
@@ -165,10 +178,28 @@ struct MenuPanelView: View {
         .padding(10)
         .frame(width: MenuBarController.width)
         .fixedSize(horizontal: false, vertical: true)
+        .padding(MenuBarController.backdropMargin)
+        // The tiles are clear glass; blurring whatever is behind them (and fading that out around them, like
+        // Control Center) keeps them readable on any wallpaper or window
+        .background(PanelBackdrop(cornerRadius: Self.cornerRadius, margin: MenuBarController.backdropMargin,
+                                  blending: backdropBlending))
+        .background(marginCatcher)
         .background(GeometryReader { Color.clear.preference(key: PanelHeightKey.self, value: $0.size.height) })
         .onPreferenceChange(PanelHeightKey.self) { h in if h > 0 { onHeight(h) } }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.status)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.operation)
+    }
+
+    /// A click in the faded margin around the tiles counts as a click outside the panel.
+    private var marginCatcher: some View {
+        GeometryReader { geo in
+            let rect = CGRect(origin: .zero, size: geo.size)
+            let tiles = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                .path(in: rect.insetBy(dx: MenuBarController.backdropMargin, dy: MenuBarController.backdropMargin))
+            Color.clear
+                .contentShape(Path { $0.addRect(rect); $0.addPath(tiles) }, eoFill: true)
+                .onTapGesture { close() }
+        }
     }
 
     // Header: who is signed in now
@@ -195,15 +226,20 @@ struct MenuPanelView: View {
     private func usageTile(_ s: Status) -> some View {
         let u = s.active?.usage
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 6) {
                 Label("Usage limits", systemImage: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Text(u?.updated.map { Fmt.relative($0) } ?? "no data yet")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                UsageFreshness(usage: u)
             }
-            UsageBar(label: "Current session · 5h", value: u?.fiveHour, stale: u?.fiveHourIsStale ?? true)
-            UsageBar(label: "Weekly", value: u?.weekly)
+            UsageBar(label: "Current session · 5h", value: u?.fiveHour, stale: u?.fiveHourIsStale ?? true,
+                     detail: Fmt.resets(u?.fiveHourResets))
+            UsageBar(label: "Weekly", value: u?.weekly, stale: u?.weeklyIsStale ?? false,
+                     detail: Fmt.resets(u?.weeklyResets))
+            if case .failed(let message) = live.phase {
+                Text(message).font(.system(size: 11)).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .glass(26)
@@ -268,8 +304,9 @@ struct MenuPanelView: View {
         HStack(spacing: 10) {
             Image(systemName: "tray.and.arrow.down.fill").foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Chats are under another account").font(.system(size: 12, weight: .semibold))
-                Text("Move them to the account you're signed in to.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(s.mismatchText.title).font(.system(size: 12, weight: .semibold))
+                Text(s.mismatchText.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Button("Move") { store.syncWorkspace() }.buttonStyle(GlassButtonStyle(prominent: true, tint: .orange))

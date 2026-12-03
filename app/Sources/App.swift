@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         AppDelegate.shared = self
         Store.shared.start()
+        LiveUsage.shared.start()
         menuBar = MenuBarController()
         menuBar.openMainWindow = { [weak self] route in self?.showMain(route) }
         updateActivationPolicy()
@@ -76,7 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var previewWindow: NSWindow?
 
     private func showPanelPreview() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: MenuBarController.width + 60, height: 620),
+        let pad: CGFloat = 16   // the panel view already carries its own blur margin
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: MenuBarController.panelWidth + pad * 2, height: 620),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
@@ -86,11 +88,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let root = MenuPanelView(onHeight: { [weak w] h in
             guard let w else { return }
             var f = w.frame
-            let target = h + 60
+            let target = h + pad * 2
             f.origin.y += f.height - target
             f.size.height = target
             w.setFrame(f, display: true)
-        }, openMain: { _ in }, close: {}).environmentObject(Store.shared).padding(.horizontal, 30)
+        }, openMain: { _ in }, close: {}).environmentObject(Store.shared)
+            .environment(\.panelBackdropBlending, .withinWindow)
+            .padding(.horizontal, pad)
             .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
             .background(  // a wallpaper-like backdrop so the glass has something to refract in screenshots
                 ZStack {

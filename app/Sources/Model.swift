@@ -8,12 +8,29 @@ struct Status: Decodable, Equatable {
     var currentProfile: String?
     var workspace: Workspace?
     var mismatch: Bool
+    /// "account", "organization" or "strays" (see the script's mismatch_reason)
+    var mismatchReason: String?
     var busy: Bool
     var appMode: String?
     var tokensToday: Int?
+    var home: String?
     var profiles: [Profile]
 
     var active: Profile? { profiles.first { $0.active } }
+
+    /// Title and hint for the "move chats" banner.
+    var mismatchText: (title: String, detail: String) {
+        switch mismatchReason {
+        case "organization":
+            return ("Claude switched this account's organization", "Your chats are still in the old one. Move them to where Claude looks now.")
+        case "strays":
+            let n = workspace?.strayChats ?? 0
+            return ("\(n) chat\(n == 1 ? " was" : "s were") saved elsewhere",
+                    "They were written under another account or organization. Bring them back into the shared workspace.")
+        default:
+            return ("Chats are under another account", "You signed in without Claude Switch. Move the shared workspace to this account.")
+        }
+    }
 }
 
 struct Workspace: Decodable, Equatable {
@@ -22,6 +39,7 @@ struct Workspace: Decodable, Equatable {
     var chats: Int
     var cowork: Int
     var lastActivity: Double?
+    var strayChats: Int?
 }
 
 struct Profile: Decodable, Identifiable, Hashable {
@@ -33,6 +51,8 @@ struct Profile: Decodable, Identifiable, Hashable {
     var hasSavedSignIn: Bool
     var holdsWorkspace: Bool
     var usage: Usage?
+    /// File holding this account's encrypted sign-in (used only by the opt-in live usage)
+    var signInFile: String?
 
     var id: String { name }
 
@@ -46,15 +66,31 @@ struct Usage: Decodable, Hashable {
     var fiveHour: Double?
     var weekly: Double?
     var at: Double?
+    /// "live" (fetched by Claude Switch) or "claude" (Claude Desktop's own history)
+    var source: String?
+    var fiveHourResetsAt: Double?
+    var weeklyResetsAt: Double?
     var history: [UsagePoint]
 
     var updated: Date? { at.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var isLive: Bool { source == "live" }
+    var fiveHourResets: Date? { fiveHourResetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var weeklyResets: Date? { weeklyResetsAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
 
-    /// The 5-hour window has certainly rolled over if the sample is older than that.
+    /// The 5-hour window has rolled over since the reading (known exactly for live readings).
     var fiveHourIsStale: Bool {
+        if let reset = fiveHourResets { return Date() >= reset }
         guard let updated else { return true }
         return Date().timeIntervalSince(updated) > 5 * 3600
     }
+
+    var weeklyIsStale: Bool {
+        if let reset = weeklyResets { return Date() >= reset }
+        return false
+    }
+
+    /// How old a reading can get before the UI calls it out.
+    var isOld: Bool { updated.map { Date().timeIntervalSince($0) > 30 * 60 } ?? true }
 }
 
 struct UsagePoint: Decodable, Hashable {
@@ -76,6 +112,21 @@ enum Fmt {
 
     static func relative(ms: Double?) -> String {
         relative(ms.map { Date(timeIntervalSince1970: $0 / 1000) })
+    }
+
+    /// "resets in 2 hr 5 min" / "resets Fri 14:00"
+    static func resets(_ date: Date?) -> String? {
+        guard let date, date > Date() else { return nil }
+        let left = date.timeIntervalSinceNow
+        if left < 24 * 3600 {
+            let f = DateComponentsFormatter()
+            f.allowedUnits = left < 3600 ? [.minute] : [.hour, .minute]
+            f.unitsStyle = .short
+            return f.string(from: max(60, left)).map { "resets in \($0)" }
+        }
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEE HH:mm")
+        return "resets \(f.string(from: date))"
     }
 
     static func compact(_ n: Int?) -> String {
